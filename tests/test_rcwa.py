@@ -152,6 +152,119 @@ def test_pol_energy_conservation():
     assert abs(R + T - np.cos(theta)) < 2e-3
 
 
+def _disk_grid(N, radius, eps_in, eps_out):
+    x0 = np.linspace(0, 1.0, N)
+    x, y = np.meshgrid(x0, x0, indexing="ij")
+    ep = np.full((N, N), eps_out, dtype=complex)
+    ep[(x - 0.5) ** 2 + (y - 0.5) ** 2 < radius**2] = eps_in
+    return ep.flatten()
+
+
+def _lossy_disk_obj(p_amp, s_amp):
+    """vacuum | 0.3-thick layer with a lossy disk (eps 12+0.8i) in vacuum | vacuum"""
+    obj = grcwa.obj(nG, [1.5, 0], [0, 1.5], 1.0, np.pi / 18, np.pi / 9, verbose=0)
+    obj.Add_LayerUniform(1.0, 1.0)
+    obj.Add_LayerGrid(0.3, 100, 100)
+    obj.Add_LayerUniform(1.0, 1.0)
+    obj.Init_Setup()
+    obj.MakeExcitationPlanewave(p_amp, 0, s_amp, 0, order=0)
+    obj.GridLayer_geteps(_disk_grid(100, 0.4, 12.0 + 0.8j, 1.0))
+    return obj
+
+
+def _ex1_obj():
+    """example/ex1.py at normal incidence: lossless, with degenerate evanescent modes"""
+    obj = grcwa.obj(301, [1.5, 0], [0, 1.5], 1.0, 0.0, 0.0, verbose=0)
+    obj.Add_LayerUniform(1.0, 1.0)
+    obj.Add_LayerGrid(0.2, 400, 400)
+    obj.Add_LayerUniform(1.0, 1.0)
+    obj.Init_Setup()
+    obj.MakeExcitationPlanewave(1, 0, 0, 0, order=0)
+    obj.GridLayer_geteps(_disk_grid(400, 0.3, 1.0, 4.0))
+    return obj
+
+
+def _dense_z_field_integral(obj, which_layer, nz=801):
+    """Simpson's rule for \\int sum_G |ex|^2+|ey|^2+|ez|^2 dz from Solve_FieldFourier."""
+    t = obj.thickness_list[which_layer]
+    z = np.linspace(0, t, nz)
+    f = np.array(
+        [
+            sum(np.sum(np.abs(np.asarray(c)) ** 2) for c in e)
+            for e, _h in obj.Solve_FieldFourier(which_layer, z)
+        ]
+    )
+    dz = z[1] - z[0]
+    return dz / 3 * (f[0] + f[-1] + 4 * f[1:-1:2].sum() + 2 * f[2:-1:2].sum())
+
+
+def _anti_hermitian_part(M):
+    M = np.asarray(M)
+    return (M - M.conj().T) / 2j
+
+
+def test_volume_integral_absorption_energy_conservation():
+    """R + T + A = 1 for a lossy patterned layer, with A from Volume_integral."""
+    for p_amp, s_amp in [(1, 0), (0, 1)]:
+        obj = _lossy_disk_obj(p_amp, s_amp)
+        R, T = obj.RT_Solve(normalize=1)
+        n = obj.nG
+        Mxy = _anti_hermitian_part(obj.Patterned_ep2_list[0][:n, :n])
+        Mz = _anti_hermitian_part(np.linalg.inv(np.asarray(obj.Patterned_epinv_list[0])))
+        A = np.real(obj.omega * obj.Volume_integral(1, Mxy, Mxy, Mz, normalize=1))
+        assert A > 0.1
+        assert abs(R + T + A - 1) < 1e-10, (p_amp, s_amp, R + T + A - 1)
+
+
+def test_volume_integral_matches_field_integral():
+    """With M = identity, Volume_integral equals a dense-z integral of the fields."""
+    obj = _lossy_disk_obj(1, 0)
+    eye = np.eye(obj.nG)
+    val = obj.Volume_integral(1, eye, eye, eye)
+    ref = _dense_z_field_integral(obj, 1)
+    assert abs(val - ref) < 1e-9 * ref
+
+
+def test_volume_integral_degenerate_modes():
+    """Degenerate modes (q_j = -conj(q_i) or q_j = conj(q_i)) must not give NaN."""
+    # patterned: ex1 at normal incidence has pairs with q_j + conj(q_i) = 0 exactly
+    obj = _ex1_obj()
+    eye = np.eye(obj.nG)
+    val = obj.Volume_integral(1, eye, eye, eye)
+    assert np.isfinite(val)
+    ref = _dense_z_field_integral(obj, 1)
+    assert abs(val - ref) < 1e-9 * ref
+
+    # lossless uniform layer: both polarizations share each q, evanescent q are imaginary
+    obj = grcwa.obj(51, [1.0, 0], [0, 1.0], 0.7, theta, phi, verbose=0)
+    obj.Add_LayerUniform(1.0, 1.0)
+    obj.Add_LayerUniform(0.5, 4.0)
+    obj.Add_LayerUniform(1.0, 1.0)
+    obj.Init_Setup()
+    obj.MakeExcitationPlanewave(1, 0, 0.5, 0.3, order=0)
+    eye = np.eye(obj.nG)
+    val = obj.Volume_integral(1, eye, eye, eye)
+    assert np.isfinite(val)
+    ref = _dense_z_field_integral(obj, 1)
+    assert abs(val - ref) < 1e-9 * ref
+
+
+def test_matrix_zintegral_limits():
+    """Matrix_zintegral against quadrature, including the x -> 0 and s -> 0 limits."""
+    t = 0.7
+    q = np.array(
+        [1.3, 1.3, 2.5j, 2.5j, 0.4 + 1e-9j, 3 + 0.2j, -0.5 + 0.6j, 1e-3, 30j, 2 + 0.05j / t]
+    )
+    Mt = np.asarray(grcwa.rcwa.Matrix_zintegral(q, t))
+    xg, wg = np.polynomial.legendre.leggauss(200)
+    z = 0.5 * t * (xg + 1)
+    w = 0.5 * t * wg
+    p = np.vstack((np.exp(1j * np.outer(q, z)), np.exp(1j * np.outer(q, t - z))))
+    ref = (np.conj(p) * w) @ p.T
+    assert np.all(np.isfinite(Mt))
+    assert np.max(np.abs(Mt - ref) / np.abs(ref)) < 1e-10
+
+
 if AG_AVAILABLE:
     grcwa.set_backend("autograd")
 

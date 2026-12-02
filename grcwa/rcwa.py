@@ -460,8 +460,12 @@ class obj:
             self.kp_list,
             self.thickness_list,
         )
+        # The field is psi(z) = F (c * p(z)), with c = [ai, bi] and
+        # p(z) = [exp(i q z), exp(i q (t - z))], so
+        #   \int psi^H M psi dz = sum_{k,l} conj(c_k) c_l (F^H M F)[k,l] Mt[k,l],
+        # where Mt[k,l] = \int conj(p_k) p_l dz (see Matrix_zintegral).
         ab = bd.hstack((ai, bi))
-        abMatrix = bd.outer(ab, bd.conj(ab))
+        abMatrix = bd.outer(bd.conj(ab), ab)
 
         Mt = Matrix_zintegral(q, self.thickness_list[which_layer])
         # overall
@@ -487,9 +491,9 @@ class obj:
             )
         )
 
-        # integral = Tr[ abMatrix * F^\dagger *  Matconv *F ]
+        # integral = sum_{k,l} abM[k,l] (F^\dagger Matconv F)[k,l]
         tmp = bd.dot(bd.dot(bd.conj(bd.transpose(F)), Mtotal), F)
-        val = bd.trace(bd.dot(abM, tmp))
+        val = bd.sum(abM * tmp)
 
         if normalize == 1:
             val = val * self.normalization
@@ -717,33 +721,70 @@ def GetZPoyntingFlux(ai, bi, omega, kp, phi, q, byorder=0):
     return forward, backward
 
 
-def Matrix_zintegral(q, thickness, shift=1e-12):
-    """Generate matrix for z-integral"""
-    nG2 = len(q)
+# Where |x t| is below this, Matrix_zintegral uses a Taylor series instead of the
+# closed form (exp(i x t) - 1)/(i x), which is 0/0 at x = 0 and loses digits near it.
+_ZINT_SERIES_CUTOFF = 0.05
+# Truncation error of the series at the cutoff: 0.05**8 / 9! ~ 1e-16 (relative).
+_ZINT_SERIES_TERMS = 8
+
+
+def _expm1_over_y(y):
+    """(exp(y) - 1)/y = sum_{n>=0} y^n/(n+1)!, truncated; for |y| <= _ZINT_SERIES_CUTOFF."""
+    val = 1.0
+    for k in range(_ZINT_SERIES_TERMS, 1, -1):
+        val = 1.0 + y * val / k
+    return val
+
+
+def Matrix_zintegral(q, thickness, shift=None):
+    r"""Generate matrix for z-integral
+
+    Returns Mt with Mt[k, l] = \int_0^t conj(p_k(z)) p_l(z) dz, where
+    p(z) = [exp(i q z), exp(i q (t - z))] holds the z-dependence of the forward and
+    backward modes of a layer of thickness t. Mt = [[Maa, Mab], [Mab, Maa]] with
+
+        Maa[i,j] = \int exp(i q_i z)^* exp(i q_j z) dz
+                 = [exp(i x t) - 1]/(i x),                   x = q_j - q_i^*
+        Mbb[i,j] = \int exp(i q_i (t-z))^* exp(i q_j (t-z)) dz = Maa[i,j]
+        Mab[i,j] = \int exp(i q_i z)^* exp(i q_j (t-z)) dz
+                 = [exp(i q_j t) - exp(-i q_i^* t)]/(i s),   s = q_j + q_i^*
+                 = exp(-i q_i^* t) [exp(i s t) - 1]/(i s)
+        Mba[i,j] = \int exp(i q_i (t-z))^* exp(i q_j z) dz = Mab[i,j]
+
+    x = 0 for a real q (lossless propagating mode) on the diagonal and for a degenerate
+    pair q_j = q_i^* off the diagonal; s = 0 for a purely imaginary q (lossless evanescent
+    mode) on the diagonal and for a degenerate pair q_j = -q_i^* off the diagonal. The
+    limits there are Maa = t and Mab = t exp(-i q_i^* t). Where |x t| or |s t| is small,
+    a Taylor series is used in place of the closed form.
+
+    shift: no longer used (the limits above are evaluated exactly); kept so that
+    existing calls still work.
+    """
     qi, qj = Gmeshgrid(q)
+    qic = bd.conj(qi)
+    x = qj - qic
+    s = qj + qic
 
-    # # Maa = \int exp(i q_i z)^* exp(i q_j z)
-    # #     = [exp(i(q_j-q_i^*)t)-1]/i(q_j-q_i^*)
-    # # Mbb = \int exp(i q_i (t-z))^* exp(i q_j (t-z))
-    # #     = exp(i(q_j-q_i^*)t)  [exp(i(q_i^*-q_j)t)-1]/i(q_i^*-q_j)
-    # #     = Maa
-    # # Mab = \int exp(i q_i z)^* exp(i q_j (t-z))
-    # #     = exp(iq_j t) [1-exp(-i(q_i^*+q_j)t)]/i(q_i^*+q_j)
-    # #     = [exp(iq_j t)-exp(-i q_i^* t)]/i(q_i^*+q_j)
-    # # Mba = \int exp(i q_i (t-z))^* exp(i q_j z)
-    # #     = exp(-iq_i^* t) [exp(i(q_j+q_i^*)t)-1]/i(q_j+q_i^*)
-    # #     = Mab
-    # Maa = (np.exp(1j*(qj-np.conj(qi))*thickness)-1)/1j/(qj-np.conj(qi))
-    # Mab = (np.exp(1j*qj*thickness)-np.exp(-1j*np.conj(qi)*thickness))/1j/(qj+np.conj(qi))
+    small_x = bd.abs(x * thickness) < _ZINT_SERIES_CUTOFF
+    small_s = bd.abs(s * thickness) < _ZINT_SERIES_CUTOFF
 
-    # M = t exp(0.5it (qj-qi^*)) sinc(0.5d (sjqj-siqi^*), note in python sinc = sin(pi x)/pi x
-    qij = qj - bd.conj(qi) + bd.eye(nG2) * shift
-    Maa = (bd.exp(1j * qij * thickness) - 1) / 1j / qij  # this is more robust
-    # Maa = thickness * np.exp(0.5j*thickness*qij) * np.sinc(0.5*thickness*qij/np.pi)
+    # Closed forms where |x t|, |s t| are not small. The divisors are set to 1 elsewhere,
+    # so that neither the values nor their autograd gradients hit 0/0 in the entries
+    # that where() discards. Both forms only contain exponentials of magnitude <= 1
+    # (Im q >= 0), so they cannot overflow.
+    x_big = bd.where(small_x, 1.0, x)
+    s_big = bd.where(small_s, 1.0, s)
+    Maa_big = (bd.exp(1j * x_big * thickness) - 1) / (1j * x_big)
+    Mab_big = (bd.exp(1j * qj * thickness) - bd.exp(-1j * qic * thickness)) / (1j * s_big)
 
-    qij2 = qj + bd.conj(qi)
-    # Mab = thickness * np.exp(0.5j*thickness*qij) * np.sinc(0.5*thickness*qij2/np.pi)
-    Mab = (bd.exp(1j * qj * thickness) - bd.exp(-1j * bd.conj(qi) * thickness)) / 1j / qij2
+    # Series where |x t|, |s t| are small.
+    x_small = bd.where(small_x, x, 0.0)
+    s_small = bd.where(small_s, s, 0.0)
+    Maa_small = thickness * _expm1_over_y(1j * x_small * thickness)
+    Mab_small = thickness * bd.exp(-1j * qic * thickness) * _expm1_over_y(1j * s_small * thickness)
+
+    Maa = bd.where(small_x, Maa_small, Maa_big)
+    Mab = bd.where(small_s, Mab_small, Mab_big)
 
     tmp1 = bd.vstack((Maa, Mab))
     tmp2 = bd.vstack((Mab, Maa))
